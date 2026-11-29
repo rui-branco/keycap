@@ -72,6 +72,7 @@ namespace Keycap
             public string Device;      // "\\.\DISPLAYn" the ramp belongs to
             public Ramp Original;      // as captured, before Keycap touched it
             public bool Applied;       // a scaled ramp is currently on the display
+            public int Percent;        // brightness level last applied (0..99)
         }
 
         static readonly Dictionary<string, Entry> _known =
@@ -249,6 +250,7 @@ namespace Keycap
                 // silent-refusal check clears it again: a ramp that reads
                 // back as the original really is not ours.
                 e.Applied = true;
+                e.Percent = percent;
 
                 // SetDeviceGammaRamp can return TRUE while silently refusing -
                 // on HDR / Advanced Colour displays, notably - so the ramp is
@@ -307,6 +309,40 @@ namespace Keycap
                 if (WaitMatch(dc, e.Original, 800)) e.Applied = false;
             }
             catch { }
+        }
+
+        /// <summary>
+        /// Re-push our last scaled ramp onto a display that already had one
+        /// applied, without blocking on read-back verification or marking the
+        /// display refused. Used while a display settles after waking from
+        /// monitor power-off, system resume or session unlock: Windows and the
+        /// display driver reset the LUT back to identity a few hundred
+        /// milliseconds after the display comes back on, without firing a
+        /// display-settings change.
+        ///
+        /// A display whose \\.\DISPLAYn device name changed behind the path is
+        /// left alone here; the follow-up scan re-captures and applies it.
+        /// </summary>
+        public static void Reapply(string path, string device)
+        {
+            if (path == null || string.IsNullOrEmpty(device)) return;
+            Entry e;
+            if (!_known.TryGetValue(path, out e) || !e.Applied || e.Percent >= 100) return;
+            if (!string.Equals(e.Device, device, StringComparison.OrdinalIgnoreCase)) return;
+
+            IntPtr dc = IntPtr.Zero;
+            try
+            {
+                dc = CreateDC("DISPLAY", e.Device, null, IntPtr.Zero);
+                if (dc == IntPtr.Zero) return;
+                Ramp scaled = Scaled(e.Original, e.Percent);
+                SetDeviceGammaRamp(dc, ref scaled);
+            }
+            catch { }
+            finally
+            {
+                if (dc != IntPtr.Zero) try { DeleteDC(dc); } catch { }
+            }
         }
 
         /// <summary>

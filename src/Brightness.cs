@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -154,12 +155,26 @@ namespace Keycap
         // collected before it fires.
         static System.Threading.Timer _settle;
 
+        // Staged recovery after a display wakes from power-off, system resume
+        // or session unlock: Windows and the GPU driver reset the gamma ramp
+        // back to identity a few hundred milliseconds after reporting the
+        // display on, so an immediate reapply gets overwritten. The first two
+        // ticks (+400 ms and +1200 ms) re-push the gamma ramps without WMI or
+        // DDC/CI overhead; the final tick (+3000 ms) runs a full scan in case
+        // monitor handles, device names or DDC/CI readiness changed while off.
+        static readonly int[] WakeDelays = new int[] { 400, 800, 1800 };
+        static System.Threading.Timer _wake;
+        static int _wakeStep = -1;
+        static long _wakeDueTicks;
+        static bool _locked;
+
         // Work asked for and not yet done. Each kind folds into one: the steps
         // add up, the monitor under the mouse is the latest one seen,
         // and each display's slider is at whatever it was set to last.
         static int _steps;
         static IntPtr _stepMon;
         static bool _scanPending;
+        static bool _reapplyPending;
         static readonly Dictionary<string, int> _sets =
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
@@ -209,11 +224,98 @@ namespace Keycap
             // inside those three seconds pushes the second scan back.
             _settle = new System.Threading.Timer(delegate { Scan(); }, null,
                                                  Timeout.Infinite, Timeout.Infinite);
+            _wake = new System.Threading.Timer(WakeTick, null,
+                                               Timeout.Infinite, Timeout.Infinite);
             SystemEvents.DisplaySettingsChanged += delegate
             {
                 Scan();
                 _settle.Change(3000, Timeout.Infinite);
+                DisplayWoke();
             };
+
+            // System resume and workstation unlock can also reset display gamma
+            // ramps without changing display settings. While the session is
+            // locked (Winlogon secure desktop), wake recovery waits for unlock.
+            SystemEvents.PowerModeChanged += delegate(object s, PowerModeChangedEventArgs e)
+            {
+                if (e.Mode == PowerModes.Suspend) DisplaySlept();
+                else if (e.Mode == PowerModes.Resume) DisplayWoke();
+            };
+            SystemEvents.SessionSwitch += delegate(object s, SessionSwitchEventArgs e)
+            {
+                if (e.Reason == SessionSwitchReason.SessionLock
+                    || e.Reason == SessionSwitchReason.ConsoleDisconnect
+                    || e.Reason == SessionSwitchReason.RemoteDisconnect)
+                {
+                    lock (_lock) _locked = true;
+                    DisplaySlept();
+                }
+                else if (e.Reason == SessionSwitchReason.SessionUnlock
+                    || e.Reason == SessionSwitchReason.ConsoleConnect
+                    || e.Reason == SessionSwitchReason.RemoteConnect)
+                {
+                    lock (_lock) _locked = false;
+                    DisplayWoke();
+                }
+            };
+        }
+
+        /// <summary>
+        /// A display just came back from power-off, resume or unlock. Schedule
+        /// the staged gamma reapply + settle scan, coalescing bursts of power
+        /// notifications into one pass.
+        /// </summary>
+        public static void DisplayWoke()
+        {
+            lock (_lock)
+            {
+                if (_locked || _wake == null) return;
+                _wakeStep = 0;
+                int delay = WakeDelays[0];
+                _wakeDueTicks = Stopwatch.GetTimestamp() + delay * Stopwatch.Frequency / 1000;
+                _wake.Change(delay, Timeout.Infinite);
+            }
+        }
+
+        /// <summary>
+        /// The display powered off or the session went away: drop any pending
+        /// wake recovery so we do not push a ramp onto a sleeping display.
+        /// </summary>
+        public static void DisplaySlept()
+        {
+            lock (_lock)
+            {
+                _wakeStep = -1;
+                _reapplyPending = false;
+                if (_wake != null) _wake.Change(Timeout.Infinite, Timeout.Infinite);
+            }
+        }
+
+        static void WakeTick(object state)
+        {
+            lock (_lock)
+            {
+                if (_locked || _wakeStep < 0 || _wakeStep >= WakeDelays.Length) return;
+                // Ignore a callback already queued just before DisplayWoke re-armed it.
+                long slack = Stopwatch.Frequency / 20;   // 50 ms timer coalescing slack
+                if (_wakeDueTicks - Stopwatch.GetTimestamp() > slack) return;
+
+                int step = _wakeStep++;
+                int next = Timeout.Infinite;
+                if (step < WakeDelays.Length - 1)
+                {
+                    _reapplyPending = true;
+                    next = WakeDelays[_wakeStep];
+                    _wakeDueTicks = Stopwatch.GetTimestamp() + next * Stopwatch.Frequency / 1000;
+                }
+                else
+                {
+                    _scanPending = true;
+                    _wakeStep = -1;
+                }
+                Monitor.Pulse(_lock);
+                if (_wake != null) _wake.Change(next, Timeout.Infinite);
+            }
         }
 
         /// <summary>Every display as last read, in Windows' order.</summary>
@@ -283,17 +385,21 @@ namespace Keycap
             for (; ; )
             {
                 bool scan;
+                bool reapply;
                 int steps;
                 IntPtr mon;
                 List<KeyValuePair<string, int>> sets;
                 lock (_lock)
                 {
-                    while (!_scanPending && _steps == 0 && _sets.Count == 0) Monitor.Wait(_lock);
+                    while (!_scanPending && !_reapplyPending && _steps == 0 && _sets.Count == 0)
+                        Monitor.Wait(_lock);
                     scan = _scanPending;
+                    reapply = _reapplyPending;
                     steps = _steps;
                     mon = _stepMon;
                     sets = new List<KeyValuePair<string, int>>(_sets);
                     _scanPending = false;
+                    _reapplyPending = false;
                     _steps = 0;
                     _sets.Clear();
                 }
@@ -303,6 +409,11 @@ namespace Keycap
                 if (scan)
                 {
                     try { ScanNow(); }
+                    catch (Exception ex) { Program.LogError(ex); }
+                }
+                else if (reapply)
+                {
+                    try { ReapplyNow(); }
                     catch (Exception ex) { Program.LogError(ex); }
                 }
                 foreach (KeyValuePair<string, int> s in sets)
@@ -316,6 +427,16 @@ namespace Keycap
                     catch (Exception ex) { Program.LogError(ex); }
                 }
             }
+        }
+
+        static void ReapplyNow()
+        {
+            List<Mon> mons = Monitors();
+            OnUi(delegate
+            {
+                foreach (Mon m in mons)
+                    if (m.Path != null) Dimmer.Reapply(m.Path, m.Handle);
+            });
         }
 
         static void ScanNow()

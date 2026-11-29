@@ -229,6 +229,16 @@ namespace Keycap
         }
 
         /// <summary>
+        /// Re-push the gamma ramp for a display whose output LUT Windows reset
+        /// on monitor wake, system resume or session unlock. UI thread only.
+        /// </summary>
+        public static void Reapply(string path, IntPtr monitor)
+        {
+            if (path == null || !Mapping.FullDimActive) return;
+            Gamma.Reapply(path, DeviceOf(monitor));
+        }
+
+        /// <summary>
         /// Close the veils of every monitor not listed - the ones that have
         /// gone - and give back the gamma ramps of those, too: a display that
         /// unplugged, or started answering DDC/CI and so is no longer dimmed
