@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace Keycap
@@ -39,6 +42,14 @@ namespace Keycap
     /// DDC/CI, and when Keycap exits: every one of those goes through Dimmer,
     /// which calls Restore, RestoreExcept or RestoreAll here.
     ///
+    /// A ramp outlives the process that set it, so the originals are kept on
+    /// disk too, in gamma.txt, from the moment one is captured until it has
+    /// been put back. A Keycap that was killed while dimming leaves the file
+    /// behind; the next one loads it, so it scales and restores from the real
+    /// original rather than capturing the dimmed ramp as if it were one, and
+    /// its first scan puts that original back on every display it no longer
+    /// dims.
+    ///
     /// UI thread only, the same contract as Dimmer: Dimmer is the only caller,
     /// and Brightness only ever reaches Dimmer on the UI thread.
     /// </summary>
@@ -72,11 +83,21 @@ namespace Keycap
             public string Device;      // "\\.\DISPLAYn" the ramp belongs to
             public Ramp Original;      // as captured, before Keycap touched it
             public bool Applied;       // a scaled ramp is currently on the display
-            public int Percent;        // brightness level last applied (0..99)
+            public int Percent;        // brightness level last applied (0..99; 100 when loaded)
         }
 
         static readonly Dictionary<string, Entry> _known =
             new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+
+        // Where every entry in _known is kept, so its original survives a
+        // Keycap that is killed while dimming. Not readonly: the tests point
+        // it at a folder of their own before anything here is used.
+        static string _file = Path.Combine(Mapping.Dir, "gamma.txt");
+
+        // Whether gamma.txt has been read yet. It is read once, by the first
+        // public call, rather than in a static constructor, so the tests can
+        // move _file first and nothing is read before anything is asked.
+        static bool _loaded;
 
         // Displays whose ramp read back unchanged after being set: path ->
         // the device name that refused. Such a display is left to the veil
@@ -168,6 +189,94 @@ namespace Keycap
         }
 
         /// <summary>
+        /// Read gamma.txt, once, into _known. Every entry in it is an original
+        /// that a Keycap before this one captured and never confirmed put
+        /// back, so its display may still carry a scaled ramp of ours: it is
+        /// loaded as Applied, so the first scan restores it or dims from it,
+        /// and at Percent 100, so Reapply leaves it alone until an Apply sets
+        /// a real level. An entry already known is not overwritten, and a
+        /// line that does not parse is skipped. A missing file is the normal
+        /// case; one that cannot be read is logged and loads nothing.
+        /// </summary>
+        static void EnsureLoaded()
+        {
+            if (_loaded) return;
+            _loaded = true;
+            try
+            {
+                if (!File.Exists(_file)) return;
+                foreach (string line in File.ReadAllLines(_file, Encoding.UTF8))
+                {
+                    if (line.StartsWith("#")) continue;
+                    string[] parts = line.Split(' ');
+                    if (parts.Length != 3 || parts[0].Length == 0 || parts[1].Length == 0) continue;
+                    if (parts[2].Length != 768 * 4) continue;
+
+                    Ramp original = NewRamp();
+                    bool ok = true;
+                    for (int i = 0; i < 768 && ok; i++)
+                    {
+                        ushort v;
+                        ok = ushort.TryParse(parts[2].Substring(i * 4, 4), NumberStyles.AllowHexSpecifier,
+                                             CultureInfo.InvariantCulture, out v);
+                        if (i < 256) original.Red[i] = v;
+                        else if (i < 512) original.Green[i - 256] = v;
+                        else original.Blue[i - 512] = v;
+                    }
+                    if (!ok || _known.ContainsKey(parts[0])) continue;
+
+                    Entry e = new Entry();
+                    e.Device = parts[1];
+                    e.Original = original;
+                    e.Applied = true;
+                    e.Percent = 100;
+                    _known[parts[0]] = e;
+                }
+            }
+            catch (Exception ex)
+            {
+                Program.LogError(ex);
+            }
+        }
+
+        /// <summary>
+        /// Write every entry in _known to gamma.txt - applied or not, since an
+        /// entry is only ever dropped once its display is known to have its
+        /// own ramp - or delete the file when nothing is known. Called when an
+        /// entry is captured and whenever one is forgotten. A save that fails
+        /// is logged and nothing more: the dimming it records has happened
+        /// either way, and the caller must not be taken down by the file.
+        /// </summary>
+        static void Save()
+        {
+            try
+            {
+                if (_known.Count == 0)
+                {
+                    if (File.Exists(_file)) File.Delete(_file);
+                    return;
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# Keycap gamma: the original ramp of each display Keycap dims. Lines: <monitor path> <device> <red green blue as hex>");
+                foreach (KeyValuePair<string, Entry> k in _known)
+                {
+                    sb.Append(k.Key).Append(' ').Append(k.Value.Device).Append(' ');
+                    foreach (ushort v in k.Value.Original.Red) sb.Append(v.ToString("X4"));
+                    foreach (ushort v in k.Value.Original.Green) sb.Append(v.ToString("X4"));
+                    foreach (ushort v in k.Value.Original.Blue) sb.Append(v.ToString("X4"));
+                    sb.AppendLine();
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(_file));
+                File.WriteAllText(_file, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                Program.LogError(ex);
+            }
+        }
+
+        /// <summary>
         /// Dim the display at <paramref name="path"/> - \\.\DISPLAYn
         /// <paramref name="device"/> - to <paramref name="percent"/> of its own
         /// brightness, at the output. True when the display is dimmed this way
@@ -181,6 +290,7 @@ namespace Keycap
         /// </summary>
         public static bool Apply(string path, string device, int percent)
         {
+            EnsureLoaded();
             if (path == null || string.IsNullOrEmpty(device)) return false;
             if (percent >= 100) { Restore(path); return true; }
 
@@ -213,6 +323,7 @@ namespace Keycap
                 // change, so there is nothing to restore to the old name - the
                 // new display is captured afresh below, as if never seen.
                 _known.Remove(path);
+                Save();
                 e = null;
             }
 
@@ -236,6 +347,10 @@ namespace Keycap
                     e.Original = original;
                     e.Applied = false;
                     _known[path] = e;
+
+                    // On disk before the first ramp is set: a Keycap killed
+                    // between the two must still leave the original behind.
+                    Save();
                 }
 
                 Ramp scaled = Scaled(e.Original, percent);
@@ -325,6 +440,7 @@ namespace Keycap
         /// </summary>
         public static void Reapply(string path, string device)
         {
+            EnsureLoaded();
             if (path == null || string.IsNullOrEmpty(device)) return;
             Entry e;
             if (!_known.TryGetValue(path, out e) || !e.Applied || e.Percent >= 100) return;
@@ -354,6 +470,7 @@ namespace Keycap
         /// </summary>
         public static bool IsApplied(string path)
         {
+            EnsureLoaded();
             if (path == null) return false;
             Entry e;
             return _known.TryGetValue(path, out e) && e.Applied;
@@ -390,10 +507,11 @@ namespace Keycap
         /// </summary>
         public static bool Restore(string path)
         {
+            EnsureLoaded();
             if (path == null) return true;
             Entry e;
             if (!_known.TryGetValue(path, out e)) return true;
-            if (!e.Applied) { _known.Remove(path); return true; }
+            if (!e.Applied) { _known.Remove(path); Save(); return true; }
 
             IntPtr dc = IntPtr.Zero;
             try
@@ -403,6 +521,7 @@ namespace Keycap
                 if (SetDeviceGammaRamp(dc, ref e.Original) && WaitMatch(dc, e.Original, 2000))
                 {
                     _known.Remove(path);
+                    Save();
                     return true;
                 }
                 // Not confirmed: set it once more and wait again before
@@ -412,6 +531,7 @@ namespace Keycap
                 if (SetDeviceGammaRamp(dc, ref e.Original) && WaitMatch(dc, e.Original, 1000))
                 {
                     _known.Remove(path);
+                    Save();
                     return true;
                 }
                 return false; // not provably ours to forget yet
@@ -433,6 +553,7 @@ namespace Keycap
         /// </summary>
         public static void RestoreAll()
         {
+            EnsureLoaded();
             foreach (string p in new List<string>(_known.Keys)) Restore(p);
             foreach (string p in new List<string>(_refused.Keys))
                 if (!_known.ContainsKey(p)) _refused.Remove(p);
@@ -459,6 +580,7 @@ namespace Keycap
         /// </summary>
         public static void RestoreExcept(ICollection<string> keep)
         {
+            EnsureLoaded();
             HashSet<string> kept = new HashSet<string>(keep ?? new string[0],
                                                         StringComparer.OrdinalIgnoreCase);
             foreach (string p in new List<string>(_known.Keys))

@@ -96,8 +96,9 @@ namespace Keycap
             // Program.Main's crash handler calls Dimmer.Clear itself, in
             // case ApplicationExit is never reached. A process killed
             // outright runs none of these - nothing in-process can - so this
-            // is best-effort covering every exit Keycap gets to see.
-            // Dimmer.Clear tolerates being called twice.
+            // is best-effort covering every exit Keycap gets to see; for the
+            // rest, Gamma keeps the originals in gamma.txt and the next start
+            // restores from them. Dimmer.Clear tolerates being called twice.
             Application.ApplicationExit += delegate { Dimmer.Clear(); };
 
             BuildRail();
