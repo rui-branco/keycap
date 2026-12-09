@@ -224,6 +224,11 @@ switched off, and when it exits. That ramp is the one the display had before
 Keycap first dimmed it — so if another tool changed the colour while Keycap
 was dimming, Keycap's restore at the end may undo that change too.
 
+A ramp outlives the program that set it, so Keycap also keeps each display's
+own ramp in `%LOCALAPPDATA%\Keycap\gamma.txt` until it has been put back. If
+Keycap is killed while dimming, the next start dims from, and restores, that
+ramp rather than the dimmed one left on the display.
+
 ### AltGr
 
 On a layout with AltGr, Windows presses a left Ctrl of its own just before
