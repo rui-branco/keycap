@@ -40,6 +40,11 @@ namespace Keycap
         bool _startHidden;
         static MainForm _instance;
 
+        // Power-setting notification handles and last seen display power states
+        // (-1 = initial delivery not yet seen; 0 = off, 1 = on, 2 = dimmed).
+        IntPtr _hConsoleDisplay, _hSessionDisplay, _hMonitorPower;
+        int _consoleDisplayState = -1, _sessionDisplayState = -1, _monitorPowerState = -1;
+
         /// <summary>
         /// A real exit, as opposed to closing the window - which only hides it.
         /// The updater needs this: its handover script waits for the process.
@@ -81,6 +86,19 @@ namespace Keycap
             // Loaded before the pages are built: the board colours itself from
             // the mapping as it is created.
             Mapping.Load();
+
+            // Whatever else happens on the way out, no display may be left
+            // with its output scaled: a gamma ramp outlives the process that
+            // set it, so exiting without restoring one would strand the
+            // screen dimmed with nothing running that knows how to undim it.
+            // This fires on the ordinary exits that run the message loop
+            // down; the normal exit also restores in OnFormClosing, and
+            // Program.Main's crash handler calls Dimmer.Clear itself, in
+            // case ApplicationExit is never reached. A process killed
+            // outright runs none of these - nothing in-process can - so this
+            // is best-effort covering every exit Keycap gets to see.
+            // Dimmer.Clear tolerates being called twice.
+            Application.ApplicationExit += delegate { Dimmer.Clear(); };
 
             BuildRail();
             BuildPages();
@@ -154,6 +172,12 @@ namespace Keycap
             }
             Hook.Stop();       // never leave a hook behind
             Osd.Hide();
+            // Nor leave a display dimmed: past the early return above this is
+            // a real exit (closing to the tray never reaches here), so close
+            // every veil and give every gamma-dimmed display its own ramp
+            // back. ApplicationExit calls this again on the way out - both
+            // halves of Dimmer.Clear are no-ops the second time.
+            Dimmer.Clear();
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; }
             base.OnFormClosing(e);
         }
@@ -313,7 +337,18 @@ namespace Keycap
         /// </summary>
         void RefreshAll()
         {
+            // A hand edit can flip the dimming switches as easily as a click
+            // in Settings can, but only a click rescans the displays - so
+            // without this the file could say software or full dimming is off
+            // while a gamma ramp the new text disowns stays on the display,
+            // and the Settings page would show off over a dimmed screen. A
+            // scan reconciles both directions: off restores ramps and clears
+            // veils, on re-routes each display the new way.
+            bool softDim = Mapping.SoftDim;
+            bool fullDim = Mapping.FullDim;
             Mapping.Load();
+            if (Mapping.SoftDim != softDim || Mapping.FullDim != fullDim)
+                Brightness.Scan();
             RefreshBattery();
             foreach (Page p in _pages) p.Reload();
 
@@ -503,9 +538,24 @@ namespace Keycap
             base.SetVisibleCore(value);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            RegisterDisplayPower();
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            UnregisterDisplayPower();
+            base.OnHandleDestroyed(e);
+        }
+
         /// <summary>
         /// A second launch broadcasts WmShow rather than starting its own
         /// process, so answer it by surfacing the window we already have.
+        /// Power-setting broadcasts tell us when Windows turns the monitor off
+        /// and back on without changing display settings, so full dimming's
+        /// gamma ramp can be reapplied once the driver finishes waking.
         /// </summary>
         protected override void WndProc(ref Message m)
         {
@@ -514,11 +564,100 @@ namespace Keycap
                 ShowWindow();
                 return;
             }
+            if (m.Msg == WM_POWERBROADCAST
+                && m.WParam.ToInt64() == PBT_POWERSETTINGCHANGE
+                && m.LParam != IntPtr.Zero)
+            {
+                OnPowerSettingChange(m.LParam);
+            }
             base.WndProc(ref m);
+        }
+
+        void RegisterDisplayPower()
+        {
+            UnregisterDisplayPower();
+            _consoleDisplayState = -1;
+            _sessionDisplayState = -1;
+            _monitorPowerState = -1;
+            _hConsoleDisplay = RegisterPowerSetting(GUID_CONSOLE_DISPLAY_STATE);
+            _hSessionDisplay = RegisterPowerSetting(GUID_SESSION_DISPLAY_STATUS);
+            _hMonitorPower = RegisterPowerSetting(GUID_MONITOR_POWER_ON);
+        }
+
+        IntPtr RegisterPowerSetting(Guid setting)
+        {
+            try { return RegisterPowerSettingNotification(Handle, ref setting, DEVICE_NOTIFY_WINDOW_HANDLE); }
+            catch { return IntPtr.Zero; }
+        }
+
+        void UnregisterDisplayPower()
+        {
+            UnregisterPowerSetting(ref _hConsoleDisplay);
+            UnregisterPowerSetting(ref _hSessionDisplay);
+            UnregisterPowerSetting(ref _hMonitorPower);
+        }
+
+        static void UnregisterPowerSetting(ref IntPtr handle)
+        {
+            if (handle == IntPtr.Zero) return;
+            IntPtr h = handle;
+            handle = IntPtr.Zero;
+            try { UnregisterPowerSettingNotification(h); } catch { }
+        }
+
+        void OnPowerSettingChange(IntPtr lParam)
+        {
+            try
+            {
+                POWERBROADCAST_SETTING ps = (POWERBROADCAST_SETTING)Marshal.PtrToStructure(
+                    lParam, typeof(POWERBROADCAST_SETTING));
+                if (ps.DataLength < 4) return;
+                int state = Marshal.ReadInt32(lParam, Marshal.SizeOf(typeof(POWERBROADCAST_SETTING)));
+
+                if (ps.PowerSetting == GUID_CONSOLE_DISPLAY_STATE)
+                    HandleDisplayState(ref _consoleDisplayState, state);
+                else if (ps.PowerSetting == GUID_SESSION_DISPLAY_STATUS)
+                    HandleDisplayState(ref _sessionDisplayState, state);
+                else if (ps.PowerSetting == GUID_MONITOR_POWER_ON)
+                    HandleDisplayState(ref _monitorPowerState, state);
+            }
+            catch { }
+        }
+
+        static void HandleDisplayState(ref int previous, int state)
+        {
+            int prev = previous;
+            previous = state;
+            // The first delivery after registration only reports the current state.
+            if (prev < 0 || prev == state) return;
+            if (state == 1) Brightness.DisplayWoke();
+            else if (state == 0) Brightness.DisplaySlept();
+        }
+
+        const int WM_POWERBROADCAST = 0x0218;
+        const int PBT_POWERSETTINGCHANGE = 0x8013;
+        const int DEVICE_NOTIFY_WINDOW_HANDLE = 0;
+
+        static readonly Guid GUID_CONSOLE_DISPLAY_STATE =
+            new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+        static readonly Guid GUID_SESSION_DISPLAY_STATUS =
+            new Guid("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5");
+        static readonly Guid GUID_MONITOR_POWER_ON =
+            new Guid("02731015-4510-4526-99E6-E5A17EBD1AEA");
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POWERBROADCAST_SETTING
+        {
+            public Guid PowerSetting;
+            public uint DataLength;
         }
 
         [DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UnregisterPowerSettingNotification(IntPtr handle);
 
         static string AppDir()
         {
