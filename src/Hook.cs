@@ -153,7 +153,7 @@ namespace Keycap
         // ---- virtual keys we care about -------------------------------------
         const int VK_LWIN = 0x5B, VK_RWIN = 0x5C;
         const int VK_LMENU = 0xA4, VK_RMENU = 0xA5;
-        const int VK_LCONTROL = 0xA2, VK_CONTROL = 0x11;
+        const int VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3, VK_CONTROL = 0x11;
         const int VK_MENU = 0x12;
         const int VK_LSHIFT = 0xA0, VK_SHIFT = 0x10;
         const int VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28;
@@ -175,12 +175,29 @@ namespace Keycap
         static volatile bool _on;       // remapping is meant to be on, installed right now or not
         // _cmdDown and _winHeld are also read by the injection thread (see Bare),
         // so they are volatile and always set before the key they stand for is sent.
-        static volatile bool _cmdDown;  // physical Command  (reports as LWin)
-        static bool _optDown;           // physical Option   (reports as LAlt)
+        static volatile bool _cmdDown;  // a Command key acting as Ctrl is held: the Command shortcuts are on
+        static bool _optDown;           // physical left Option (reports as LAlt), as the Option layer
+        static int _optLayer;           // what that press started: VK_LMENU (as Alt) or VK_LWIN (as Windows)
         static bool _altTabbing;        // Option+Tab switcher is open
         static volatile bool _winHeld;  // we are holding Win on Option's behalf
         static bool _altHeld;           // we are holding Alt on Option's behalf
         static bool _optUsed;           // a key was pressed while Option was held
+
+        // Every physical modifier Keycap can remap, by the virtual key it reports.
+        static readonly int[] ModKeys = { VK_LWIN, VK_RWIN, VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL };
+        // What each one's press did, so its release undoes exactly that whatever
+        // the mapping says by then: the key we are holding down for it, PASS
+        // when it went through as itself, 0 while it is up. Written only here;
+        // the injection thread reads it too (see Bare), through Owns.
+        static readonly int[] _modOwn = new int[256];
+        const int PASS = -1;
+        // Nothing else has been pressed since this modifier went down - so its
+        // release is a lone tap, which opens Start or the menu bar on purpose.
+        static readonly bool[] _modAlone = new bool[256];
+        // On layouts with AltGr, Windows presses a left Ctrl of its own just
+        // before right Alt. Its scancode carries this flag, which no real key does.
+        const int SC_SIMULATED = 0x200;
+        static bool _altGrEaten;        // the AltGr Ctrl going down was swallowed, so its up is too
 
         public static bool Running { get { return _running; } }
         public static event EventHandler Changed;
@@ -470,7 +487,7 @@ namespace Keycap
         static void CheckAlive()
         {
             if (_hook == IntPtr.Zero) return;
-            if (_cmdDown || _optDown || _winHeld || _altHeld || _altTabbing || _pressed.Count > 0) return;  // mid-chord
+            if (_cmdDown || _optDown || _winHeld || _altHeld || _altTabbing || _pressed.Count > 0 || AnyOwned()) return;  // mid-chord
             if (unchecked(Environment.TickCount - _rearmed) < 3000) return;
 
             LASTINPUTINFO li = new LASTINPUTINFO();
@@ -501,8 +518,15 @@ namespace Keycap
             if (_altTabbing) { Key(VK_LMENU, false); _altTabbing = false; }
             if (_winHeld) { _winHeld = false; Key(VK_LWIN, false); }
             if (_altHeld) { Key(VK_LMENU, false); _altHeld = false; }
-            if (_cmdDown) { _cmdDown = false; Key(VK_LCONTROL, false); }
+            // Every modifier acting as another - Command as Ctrl among them.
+            // A Windows or Alt key let go of here would otherwise open Start or
+            // the menu bar.
+            int[] held = OwnedTargets();
+            for (int i = 0; i < ModKeys.Length; i++) SetOwn(ModKeys[i], 0);
+            if (MasksNeeded(held)) Tap(VK_MASK);
+            foreach (int vk in held) Key(vk, false);
             _optDown = false;
+            _optLayer = 0;
             _optUsed = false;
 
             // Remapped keys too: their ups would otherwise never be sent.
@@ -575,7 +599,22 @@ namespace Keycap
         static void Send(INPUT[] inputs)
         {
             for (int n = 0; n < inputs.Length; n++) Note(ref inputs[n]);
+            if (_sink != null) { foreach (INPUT i in inputs) Record(i); return; }
             SendInput((uint)inputs.Length, inputs, InputSize);
+        }
+
+        // The tests set this, and what would have gone out is written down
+        // here instead of sent: "A2+" for a key going down, "A2-" for one
+        // coming up, "SC01A+" for a scancode, "U+" with the character for text.
+        static List<string> _sink = null;
+
+        static void Record(INPUT i)
+        {
+            uint f = i.u.ki.dwFlags;
+            string edge = (f & KEYEVENTF_KEYUP) != 0 ? "-" : "+";
+            if ((f & KEYEVENTF_UNICODE) != 0) _sink.Add("U" + edge + (char)i.u.ki.wScan);
+            else if ((f & KEYEVENTF_SCANCODE) != 0) _sink.Add("SC" + i.u.ki.wScan.ToString("X3") + edge);
+            else _sink.Add(i.u.ki.wVk.ToString("X2") + edge);
         }
 
         /// <summary>
@@ -637,6 +676,7 @@ namespace Keycap
         {
             INPUT i = Vk(vk, down);
             Note(ref i);
+            if (_sink != null) { Record(i); return; }
             SendInput(1, ref i, InputSize);
         }
 
@@ -665,6 +705,7 @@ namespace Keycap
                            | (ext ? KEYEVENTF_EXTENDEDKEY : 0);
             i.u.ki.dwExtraInfo = Mark;
             Note(ref i);
+            if (_sink != null) { Record(i); return; }
             SendInput(1, ref i, InputSize);
         }
 
@@ -700,18 +741,23 @@ namespace Keycap
         /// </summary>
         static void Bare(Action act)
         {
-            bool cmd = _cmdDown, win = _winHeld, alt = _altHeld;   // read on the hook thread
+            bool win = _winHeld, alt = _altHeld;   // read on the hook thread
+            // What remapped modifiers are holding - Ctrl for Command, or a
+            // Windows key for a Control set to act as one. Usually one or none.
+            int[] held = OwnedTargets();
             // Alt is not put back afterwards: pressed again with nothing after
             // it, letting go of Option would open the menu bar. The next key
             // that needs Alt presses it again.
             _altHeld = false;
             Post(delegate
             {
-                // A key between Alt going down and up keeps its release from
-                // opening the menu bar. 0xE8 is unassigned, so nothing reacts
-                // to it - the same mask AutoHotkey uses.
-                if (alt) { Tap(VK_MASK); Key(VK_LMENU, false); }
-                if (cmd) Key(VK_LCONTROL, false);
+                // A key between Alt or Windows going down and up keeps its
+                // release from opening the menu bar or Start. 0xE8 is
+                // unassigned, so nothing reacts to it - the same mask
+                // AutoHotkey uses.
+                if (alt || MasksNeeded(held)) Tap(VK_MASK);
+                if (alt) Key(VK_LMENU, false);
+                foreach (int vk in held) Key(vk, false);
                 if (win) Key(VK_LWIN, false);
                 act();
                 // Put back only what is still held: a Command or Option let go
@@ -719,8 +765,20 @@ namespace Keycap
                 // Checked again after the restore, for a release that lands in
                 // between.
                 if (win && _winHeld) { Key(VK_LWIN, true); if (!_winHeld) Key(VK_LWIN, false); }
-                if (cmd && _cmdDown) { Key(VK_LCONTROL, true); if (!_cmdDown) Key(VK_LCONTROL, false); }
+                foreach (int vk in held)
+                    if (Owns(vk)) { Key(vk, true); if (!Owns(vk)) Key(vk, false); }
             });
+        }
+
+        static bool MasksNeeded(int[] keys)
+        {
+            foreach (int vk in keys) if (IsWinOrAlt(vk)) return true;
+            return false;
+        }
+
+        static bool IsWinOrAlt(int vk)
+        {
+            return vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
         }
 
         // ---- the injection thread -------------------------------------------
@@ -838,21 +896,204 @@ namespace Keycap
             return CallNextHookEx(_hook, code, wParam, ref k);
         }
 
-        static int VkOf(string name)
+        // ---- modifiers acting as other modifiers -------------------------
+
+        static bool IsModifier(int vk)
         {
-            switch (name)
+            return vk == VK_LWIN || vk == VK_RWIN || vk == VK_LMENU || vk == VK_RMENU
+                || vk == VK_LCONTROL || vk == VK_RCONTROL;
+        }
+
+        static bool IsCtrl(int vk) { return vk == VK_LCONTROL || vk == VK_RCONTROL; }
+
+        /// <summary>Record what a modifier's press did. Before the key it stands
+        /// for goes out, as with _cmdDown - which follows from it.</summary>
+        static void SetOwn(int src, int what)
+        {
+            Thread.VolatileWrite(ref _modOwn[src], what);
+            // The Command shortcuts are on while either Command key acts as Ctrl.
+            _cmdDown = IsCtrl(_modOwn[VK_LWIN]) || IsCtrl(_modOwn[VK_RWIN]);
+        }
+
+        /// <summary>A remapped modifier is holding this key down. Any thread.</summary>
+        static bool Owns(int vk)
+        {
+            for (int i = 0; i < ModKeys.Length; i++)
+                if (Thread.VolatileRead(ref _modOwn[ModKeys[i]]) == vk) return true;
+            return false;
+        }
+
+        static bool AnyOwned()
+        {
+            for (int i = 0; i < ModKeys.Length; i++)
+                if (_modOwn[ModKeys[i]] > 0) return true;
+            return false;
+        }
+
+        static readonly int[] NoKeys = new int[0];
+
+        /// <summary>The keys remapped modifiers are holding down, each once.</summary>
+        static int[] OwnedTargets()
+        {
+            List<int> held = null;
+            for (int i = 0; i < ModKeys.Length; i++)
             {
-                case "LCtrl": return VK_LCONTROL;
-                case "RCtrl": return 0xA3;
-                case "LWin": return VK_LWIN;
-                case "RWin": return VK_RWIN;
-                case "LAlt": return VK_LMENU;
-                case "RAlt": return VK_RMENU;
+                int vk = _modOwn[ModKeys[i]];
+                if (vk <= 0) continue;
+                if (held == null) held = new List<int>(2);
+                if (!held.Contains(vk)) held.Add(vk);
             }
-            return 0;
+            return held == null ? NoKeys : held.ToArray();
+        }
+
+        /// <summary>Someone else of ours still holds this key: another remapped
+        /// modifier, or the Option layer.</summary>
+        static bool HeldElsewhere(int vk)
+        {
+            if (Owns(vk)) return true;
+            if (vk == VK_LMENU && (_altHeld || _altTabbing)) return true;
+            if (vk == VK_LWIN && _winHeld) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// A modifier acting as another: its press sends the target instead,
+        /// and its release lets go of exactly what the press sent. Two keys can
+        /// act as the same one - both Commands as Ctrl, Control and Command both
+        /// as Windows - and then the target goes up with the last of them.
+        /// False when the key goes through as itself.
+        /// </summary>
+        static bool Remap(int src, int target, bool down)
+        {
+            int own = _modOwn[src];
+            if (down)
+            {
+                if (own > 0) { Key(own, true); return true; }     // auto-repeat
+                if (own == PASS) return false;
+                if (target == 0) { SetOwn(src, PASS); return false; }
+                _modAlone[src] = true;
+                SetOwn(src, target);
+                Key(target, true);
+                return true;
+            }
+
+            // A release whose press we did not see, or whose press ReleaseAll
+            // already undid: the mapping decides, as it would have for the press.
+            if (own == 0) return target != 0;
+            SetOwn(src, 0);
+            if (own == PASS) return false;
+            if (!HeldElsewhere(own))
+            {
+                // Released alone it is a tap, and opens Start or the menu bar as
+                // the real key would. After anything else it must not.
+                if (!_modAlone[src] && IsWinOrAlt(own)) Tap(VK_MASK);
+                Key(own, false);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The Ctrl that AltGr presses. It reports as left Control but belongs
+        /// to right Option: when right Option is remapped it is swallowed with
+        /// it - or the remapped key would arrive with Ctrl held - and otherwise
+        /// it goes through untouched, never remapped as if Control were pressed.
+        /// </summary>
+        static bool AltGrCtrl(Mapping.Snapshot map, bool down)
+        {
+            if (!down)
+            {
+                bool eaten = _altGrEaten;
+                _altGrEaten = false;
+                return eaten;
+            }
+            // It comes just before right Alt's own press, so a press still held
+            // decides first, then the mapping.
+            int own = _modOwn[VK_RMENU];
+            _altGrEaten = own != 0 ? own > 0 : map.ModTo[VK_RMENU] != 0;
+            return _altGrEaten;
+        }
+
+        /// <summary>
+        /// Left Option. Set to Alt or to Windows it is the Option layer - Alt or
+        /// Windows held, with the Mac editing keys on top; set to anything else
+        /// it is a plain remap, like every other modifier. A press is finished
+        /// by whatever started it, even if the mapping changed meanwhile.
+        /// </summary>
+        static bool Option(Mapping.Snapshot map, bool down)
+        {
+            int layer;
+            if (_optDown) layer = _optLayer;
+            else if (_modOwn[VK_LMENU] != 0) layer = 0;
+            else
+            {
+                int t = map.ModTo[VK_LMENU];
+                layer = t == VK_LMENU || t == VK_LWIN ? t : 0;
+            }
+            if (layer == 0) return Remap(VK_LMENU, map.ModTo[VK_LMENU], down);
+
+            if (layer == VK_LMENU)
+            {
+                // Option as Alt. Alt goes down with Option, so Alt+click and
+                // Alt+letter behave as on any Windows keyboard; the Mac
+                // editing combos lift it out of the way (see Bare).
+                if (down)
+                {
+                    if (_optDown) return true;          // auto-repeat
+                    _optDown = true;
+                    _optLayer = layer;
+                    _optUsed = false;
+                    Key(VK_LMENU, true);
+                    _altHeld = true;
+                }
+                else
+                {
+                    _optDown = false;
+                    _optLayer = 0;
+                    if (_altHeld) { _altHeld = false; if (!Owns(VK_LMENU)) Key(VK_LMENU, false); }
+                }
+                return true;
+            }
+
+            // Option as Windows.
+            _optDown = down;
+            _optLayer = down ? layer : 0;
+            if (down)
+            {
+                _optUsed = false;
+            }
+            else
+            {
+                if (_altTabbing)
+                {
+                    _altTabbing = false;
+                    if (!Owns(VK_LMENU)) Key(VK_LMENU, false);   // releasing Option commits the switcher
+                }
+                else if (_winHeld)
+                {
+                    _winHeld = false;
+                    if (!Owns(VK_LWIN)) Key(VK_LWIN, false);
+                }
+                else if (!_optUsed)
+                {
+                    // Option on its own is a Windows tap: opens Start.
+                    Key(VK_LWIN, true);
+                    Key(VK_LWIN, false);
+                }
+            }
+            // Win is held lazily, only once a key actually needs it - a
+            // Win press released with nothing in between counts as a tap
+            // and would open Start in the middle of Option+Tab.
+            return true;
         }
 
         static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        /// <summary>A key went down: no modifier held before it is a lone tap any more.</summary>
+        static void NotAlone(int vk)
+        {
+            for (int i = 0; i < ModKeys.Length; i++)
+                if (ModKeys[i] != vk) _modAlone[ModKeys[i]] = false;
+        }
 
         /// <summary>The tail of what is being typed, for abbreviations - in
         /// capitals, since that is what a letter's virtual key is.</summary>
@@ -907,7 +1148,7 @@ namespace Keycap
         /// </summary>
         static void Reconcile()
         {
-            if (!_cmdDown && !_optDown && !_winHeld && !_altHeld && !_altTabbing && _pressed.Count == 0) return;
+            if (!_cmdDown && !_optDown && !_winHeld && !_altHeld && !_altTabbing && _pressed.Count == 0 && !AnyOwned()) return;
             if (unchecked(Environment.TickCount - _lastEvent) < 4000) return;
             ReleaseAll();
         }
@@ -995,79 +1236,30 @@ namespace Keycap
             // when something changes, never edited, so there is nothing to lock.
             Mapping.Snapshot map = Mapping.Live;
 
-            // ---- modifiers: Command -> Ctrl, Option -> Alt -----------------
-            if (vk == VK_LWIN)
+            // ---- modifiers ----------------------------------------------------
+            // Each of them, on either side, acts as whatever the board says:
+            // Command as Ctrl (with the Command shortcuts below), left Option as
+            // Alt or Windows (with the Option layer), and any of them as any
+            // other. One left alone goes on below like any other key.
+            if (vk == VK_LCONTROL && (sc & SC_SIMULATED) != 0)
             {
-                string dst = map.CmdDst;
-                if (dst == "LWin") return false;          // left as the Windows key
-                _cmdDown = down && dst == "LCtrl";
-                int target = VkOf(dst);
-                if (target == 0) return false;
-                Key(target, down);
-                return true;
+                if (AltGrCtrl(map, down)) return true;
             }
-            if (vk == VK_LMENU)
+            else if (IsModifier(vk))
             {
-                string optDst = map.OptDst;
-                if (optDst == "LAlt")
+                if (down) NotAlone(vk);
+                bool mine = vk == VK_LMENU ? Option(map, down) : Remap(vk, map.ModTo[vk], down);
+                if (mine)
                 {
-                    // Option as Alt. Alt goes down with Option, so Alt+click and
-                    // Alt+letter behave as on any Windows keyboard; the Mac
-                    // editing combos below lift it out of the way (see Bare).
                     if (down)
                     {
-                        if (_optDown) return true;          // auto-repeat
-                        _optDown = true;
-                        _optUsed = false;
-                        Key(VK_LMENU, true);
-                        _altHeld = true;
-                    }
-                    else
-                    {
-                        _optDown = false;
-                        if (_altHeld) { Key(VK_LMENU, false); _altHeld = false; }
+                        if (_optDown && vk != VK_LMENU) _optUsed = true;
+                        _typedLen = 0;
                     }
                     return true;
                 }
-                if (optDst != "LWin")
-                {
-                    int t = VkOf(optDst);
-                    if (t == 0) return false;
-                    _optDown = false;
-                    Key(t, down);
-                    return true;
-                }
-                _optDown = down;
-                if (down)
-                {
-                    _optUsed = false;
-                }
-                else
-                {
-                    if (_altTabbing)
-                    {
-                        Key(VK_LMENU, false);   // releasing Option commits the switcher
-                        _altTabbing = false;
-                    }
-                    else if (_winHeld)
-                    {
-                        _winHeld = false;
-                        Key(VK_LWIN, false);
-                    }
-                    else if (!_optUsed)
-                    {
-                        // Option on its own is a Windows tap: opens Start.
-                        Key(VK_LWIN, true);
-                        Key(VK_LWIN, false);
-                    }
-                }
-                // Win is held lazily, only once a key actually needs it - a
-                // Win press released with nothing in between counts as a tap
-                // and would open Start in the middle of Option+Tab.
-                return true;
             }
-            // right Command stays the Windows key; Control stays Control;
-            // right Option stays AltGr - all pass through untouched.
+            else if (down) NotAlone(vk);
 
             if (!down) return ScanRemap(map, sc, false);
 
@@ -1157,7 +1349,7 @@ namespace Keycap
             if (_optDown)
             {
                 _optUsed = true;
-                bool asAlt = map.OptAsAlt;
+                bool asAlt = _optLayer == VK_LMENU;
                 // Option+Tab is the app switcher. Alt has to stay held while
                 // Tab is tapped, or the list closes after one step - so swap
                 // the Windows key we are holding for Alt and keep it down
@@ -1166,7 +1358,7 @@ namespace Keycap
                 {
                     if (!_altTabbing)
                     {
-                        if (_winHeld) { _winHeld = false; Key(VK_LWIN, false); }
+                        if (_winHeld) { _winHeld = false; if (!Owns(VK_LWIN)) Key(VK_LWIN, false); }
                         Key(VK_LMENU, true);
                         _altTabbing = true;
                     }

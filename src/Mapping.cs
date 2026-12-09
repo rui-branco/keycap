@@ -183,9 +183,13 @@ namespace Keycap
         /// </summary>
         public sealed class Snapshot
         {
-            /// <summary>What left Command and left Option act as.</summary>
-            public string CmdDst = "LCtrl", OptDst = "LAlt";
-            public bool OptAsAlt = true;
+            /// <summary>
+            /// What each physical modifier acts as, by the virtual key it
+            /// reports: the virtual key to send instead, or 0 when Keycap
+            /// leaves it alone. Left Option set to Alt keeps VK_LMENU here: that
+            /// is the Option layer, not a key left alone.
+            /// </summary>
+            public readonly int[] ModTo = new int[256];
             public bool BrightnessKeys = true;
             public LiveScan[] Scans = new LiveScan[0];
             public LivePhrase[] Combos = new LivePhrase[0];
@@ -249,7 +253,30 @@ namespace Keycap
             }
         }
 
-        static volatile Snapshot _live = new Snapshot();
+        static volatile Snapshot _live = DefaultSnapshot();
+
+        static Snapshot DefaultSnapshot()
+        {
+            Snapshot s = new Snapshot();
+            s.ModTo[ModVk("LWin")] = ModVk("LCtrl");
+            s.ModTo[ModVk("LAlt")] = ModVk("LAlt");
+            return s;
+        }
+
+        /// <summary>The virtual key of a modifier as the mapping file names it, or 0.</summary>
+        public static int ModVk(string name)
+        {
+            switch (name)
+            {
+                case "LCtrl": return 0xA2;
+                case "RCtrl": return 0xA3;
+                case "LWin": return 0x5B;
+                case "RWin": return 0x5C;
+                case "LAlt": return 0xA4;
+                case "RAlt": return 0xA5;
+            }
+            return 0;
+        }
 
         /// <summary>The mapping as it stands, for the hook. Any thread.</summary>
         public static Snapshot Live { get { return _live; } }
@@ -261,10 +288,20 @@ namespace Keycap
         static void Publish()
         {
             Snapshot s = new Snapshot();
-            Mod cmd = FindMod("LWin"), opt = FindMod("LAlt");
-            if (cmd != null) s.CmdDst = cmd.Dst;
-            if (opt != null) s.OptDst = opt.Dst;
-            s.OptAsAlt = s.OptDst == "LAlt";
+            // Every modifier the board lets you change, on either side. A key
+            // with no line, or set to act as what it already is, is left alone:
+            // right Command as the Windows key stays the real Windows key. The
+            // exceptions are left Option, whose Alt is the Option layer, and
+            // right Option, whose Alt is AltGr on many layouts - set to Alt, it
+            // is the plain Alt it is labelled.
+            foreach (Mod m in Mods)
+            {
+                int src = ModVk(m.Src), dst = ModVk(m.Dst);
+                if (src == 0 || dst == 0) continue;
+                if (m.Src != "LAlt" && m.Src != "RAlt" && Act(m.Src) == Act(m.Dst)) continue;
+                if (m.Src == "RAlt" && m.Dst == "RAlt") continue;
+                s.ModTo[src] = dst;
+            }
             s.BrightnessKeys = BrightnessKeys;
 
             List<LiveScan> scans = new List<LiveScan>();
