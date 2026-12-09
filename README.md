@@ -35,6 +35,7 @@ every key actually does, and lets you change any of it by clicking a key.
 - **Command → Ctrl** — `⌘C`, `⌘V`, `⌘A`, `⌘Z` behave as they do on macOS
 - **Option → Alt**, where it physically sits, keeping `⌥←/→` word-jump, `⌥⇧←/→` word select and `⌥⌫` delete-word
 - **Option+Tab** is the app switcher; right **Command** stays the Windows key
+- **Every modifier can be changed**, on either side — click Control, Command or Option on the board and make it Ctrl, the Windows key or Alt. A Command key set to Ctrl, left or right, gets the `⌘` shortcuts
 - **Scancode fixes** for the keys Apple reports differently, applied per keyboard layout
 - **The function row does what is printed on it** — brightness (on an external monitor too, over DDC/CI), Mission Control, Search, microphone mute, media, volume
 - **Phrases** — a key combination, or a word that expands as you type it
@@ -165,7 +166,8 @@ lands. Each repair is logged to `%LOCALAPPDATA%\Keycap\error.log` with the app
 that was in front.
 
 A remapped key's release always undoes exactly what its press sent, even if the
-layout or a rule changed in between. And starting Keycap lets go of any key
+layout or a rule changed in between. Two keys acting as the same modifier —
+both Commands as Ctrl, say — share it: it goes up with the last of them. And starting Keycap lets go of any key
 Windows still thinks is held, such as one left down by a Keycap that was closed
 mid-press.
 
@@ -196,6 +198,13 @@ click-through dark layer over its picture, so `F1` and `F2` still work on it.
 That can only go below the monitor's own brightness, and it bottoms out at a
 level that stays readable. It is left out of screenshots and screen shares, a
 full-screen game may draw over it, and it can be switched off in **Settings**.
+
+### AltGr
+
+On a layout with AltGr, Windows presses a left Ctrl of its own just before
+right Alt. Keycap tells it apart from the real Control key, so a Control set
+to act as the Windows key leaves AltGr alone; and when right Option is
+remapped, that Ctrl is dropped along with it.
 
 ### The Globe key
 
