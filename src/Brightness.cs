@@ -228,6 +228,9 @@ namespace Keycap
                                                Timeout.Infinite, Timeout.Infinite);
             SystemEvents.DisplaySettingsChanged += delegate
             {
+                // Turning HDR on or off changes the display mode, and with it
+                // whether a display takes a gamma ramp: ask again.
+                Gamma.ForgetRefusals();
                 Scan();
                 _settle.Change(3000, Timeout.Infinite);
                 DisplayWoke();
@@ -935,7 +938,7 @@ namespace Keycap
         /// name reads \\?\DISPLAY#APT4778#5&amp;92adb24&amp;0&amp;UID4353#{guid};
         /// WMI's instance is DISPLAY\APT4778\5&amp;92adb24&amp;0&amp;UID4353_0.
         /// </summary>
-        static string InterfacePath(string device)
+        internal static string InterfacePath(string device)
         {
             DISPLAY_DEVICE dd = new DISPLAY_DEVICE();
             dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE));

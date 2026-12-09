@@ -84,6 +84,7 @@ namespace Keycap
                     _bright.Invalidate();
                 }
                 if (!on) Dimmer.Clear();
+                Gamma.ForgetRefusals();
                 Brightness.Scan();      // every display is sorted again, veils and all
             });
             _bright.Add("Dim displays that cannot be controlled",
@@ -96,6 +97,7 @@ namespace Keycap
             {
                 Mapping.FullDim = on;
                 Mapping.Save();
+                Gamma.ForgetRefusals();
                 Brightness.Scan();      // every display is sorted again, ramps and all
             });
             // Full dimming rides on software dimming: with that off, this

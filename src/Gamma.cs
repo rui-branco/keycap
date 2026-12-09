@@ -51,7 +51,8 @@ namespace Keycap
     /// dims.
     ///
     /// UI thread only, the same contract as Dimmer: Dimmer is the only caller,
-    /// and Brightness only ever reaches Dimmer on the UI thread.
+    /// and Brightness only ever reaches Dimmer on the UI thread. The one
+    /// exception is ForgetRefusals, which only raises a flag.
     /// </summary>
     public static class Gamma
     {
@@ -101,13 +102,20 @@ namespace Keycap
 
         // Displays whose ramp read back unchanged after being set: path ->
         // the device name that refused. Such a display is left to the veil
-        // rather than being asked again on every key press. The refusal is
+        // rather than being asked again on every key press or every scan -
+        // finding out costs a second on the UI thread. The refusal is
         // forgotten when the device behind the path changes (a different
-        // display may behave differently), when everything is restored, and
-        // at the end of every scan - see RestoreExcept - so a display whose
-        // circumstances change, HDR switched off say, is tried again.
+        // display may behave differently), when the display goes away or
+        // everything is restored - see RestoreExcept and RestoreAll - and
+        // when ForgetRefusals says something could have changed it, so a
+        // display whose circumstances change, HDR switched off say, is
+        // tried again.
         static readonly Dictionary<string, string> _refused =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // Raised by ForgetRefusals, from any thread, and acted on by the next
+        // Apply, on the UI thread, which lowers it and clears _refused.
+        static volatile bool _forgetRefusals;
 
         // Where the read-back is checked: spread across the ramp, so a ramp
         // that took only at the top or the bottom still shows. The top entry
@@ -291,6 +299,11 @@ namespace Keycap
         public static bool Apply(string path, string device, int percent)
         {
             EnsureLoaded();
+            if (_forgetRefusals)
+            {
+                _forgetRefusals = false;
+                _refused.Clear();
+            }
             if (path == null || string.IsNullOrEmpty(device)) return false;
             if (percent >= 100) { Restore(path); return true; }
 
@@ -516,6 +529,25 @@ namespace Keycap
             IntPtr dc = IntPtr.Zero;
             try
             {
+                // The \\.\DISPLAYn name the original was captured on may
+                // belong to another monitor now: Windows hands the names out
+                // afresh when displays come and go, and gamma.txt carries
+                // entries across a restart. Setting the original there would
+                // put one monitor's ramp on another, so it is not set at all.
+                // The monitor at this path changed names or went away, and
+                // Windows resets a display's ramp when displays change - the
+                // same reasoning as the device-changed branch in Apply - so
+                // nothing of ours is left on it to put back. A name that
+                // cannot be looked up at all says nothing either way, and is
+                // tried as before.
+                string now = Brightness.InterfacePath(e.Device);
+                if (now != null && !string.Equals(now, path, StringComparison.OrdinalIgnoreCase))
+                {
+                    _known.Remove(path);
+                    Save();
+                    return true;
+                }
+
                 dc = CreateDC("DISPLAY", e.Device, null, IntPtr.Zero);
                 if (dc == IntPtr.Zero) return false;            // kept: a later call retries
                 if (SetDeviceGammaRamp(dc, ref e.Original) && WaitMatch(dc, e.Original, 2000))
@@ -565,18 +597,22 @@ namespace Keycap
         /// the monitor itself now. Their refusals go with them: the path is
         /// free for whatever display turns up there next.
         ///
-        /// A kept display's refusal goes too - dropped only, never restored
-        /// here. Refusals are judged on the display as it was: a user who
-        /// turns HDR off should have the ramp tried again, not be veiled for
-        /// the rest of the process's life. Dimmer.Keep runs at the end of
-        /// every scan, after that scan's Dimmer.Set calls, so the retry
-        /// happens on the next scan or the next brightness change rather
-        /// than this one - once per scan, never per key press. There is no
-        /// double-dimming in it either way: the retry is an ordinary Apply,
-        /// which restores anything of its own before it can fail, and
-        /// Dimmer takes the veil away whenever a ramp of ours is on the
-        /// display - on an Apply that succeeds, and on one that fails with
-        /// the ramp still applied - keeping it only where no ramp remains.
+        /// A kept display keeps its refusal. Finding out that a display
+        /// refuses costs about a second on the UI thread (WaitMatch), and
+        /// Brightness scans whenever the Settings page is entered, so a
+        /// refusal dropped at every scan would freeze the window again on
+        /// the next brightness change after each. Refusals are judged on the
+        /// display as it was, though: a user who turns HDR off should have
+        /// the ramp tried again, not be veiled for the rest of the process's
+        /// life. So a refusal is retried only when something could have
+        /// changed it - a display settings change, which turning HDR on or
+        /// off is, or a dimming switch flipped - through ForgetRefusals.
+        /// There is no double-dimming in that retry either way: it is an
+        /// ordinary Apply, which restores anything of its own before it can
+        /// fail, and Dimmer takes the veil away whenever a ramp of ours is on
+        /// the display - on an Apply that succeeds, and on one that fails
+        /// with the ramp still applied - keeping it only where no ramp
+        /// remains.
         /// </summary>
         public static void RestoreExcept(ICollection<string> keep)
         {
@@ -586,7 +622,20 @@ namespace Keycap
             foreach (string p in new List<string>(_known.Keys))
                 if (!kept.Contains(p)) Restore(p);
             foreach (string p in new List<string>(_refused.Keys))
-                _refused.Remove(p);
+                if (!kept.Contains(p)) _refused.Remove(p);
+        }
+
+        /// <summary>
+        /// Have every display that refused its ramp asked again, because
+        /// something has happened that could change its answer: the display
+        /// mode changed (turning HDR on or off does that), or software or
+        /// full dimming was switched. Unlike everything else here this is
+        /// safe from any thread - it only raises a flag, and the next Apply,
+        /// on the UI thread, forgets the refusals before it looks at them.
+        /// </summary>
+        public static void ForgetRefusals()
+        {
+            _forgetRefusals = true;
         }
     }
 }
