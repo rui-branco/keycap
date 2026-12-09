@@ -1,20 +1,26 @@
 using System;
 using System.Collections;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Windows.Forms;
 
 namespace Keycap.Tests
 {
     /// <summary>
-    /// How Keycap.Gamma keeps the original ramps in gamma.txt, driven through
-    /// reflection. The file is pointed at a fresh temp folder before anything
-    /// else, so the real gamma.txt is never read or written, and the only
-    /// device named is one that does not exist (\\.\DISPLAY99): CreateDC fails
-    /// for it, so no real display's ramp is ever read or set. Every check says
-    /// PASS or FAIL and names itself, and the exit code is 0 only when they
-    /// all hold.
+    /// How Keycap.Gamma keeps the original ramps in gamma.txt and remembers
+    /// displays that refuse a ramp, driven through reflection. The file is
+    /// pointed at a fresh temp folder before anything else, so the real
+    /// gamma.txt is never read or written. Every device named is one that does
+    /// not exist (\\.\DISPLAY99), for which CreateDC fails, except in
+    /// WrongMonitorNeverWritten: that one reads the first real display's ramp,
+    /// checks Gamma left it alone, and always sets the ramp it read back
+    /// afterwards - nothing else is ever written to a real display. Every
+    /// check says PASS or FAIL and names itself, and the exit code is 0 only
+    /// when they all hold.
     /// </summary>
     static class GammaTests
     {
@@ -27,7 +33,17 @@ namespace Keycap.Tests
         static readonly FieldInfo FileField = GammaType.GetField("_file", Statics);
         static readonly FieldInfo LoadedField = GammaType.GetField("_loaded", Statics);
         static readonly FieldInfo KnownField = GammaType.GetField("_known", Statics);
+        static readonly FieldInfo RefusedField = GammaType.GetField("_refused", Statics);
         static readonly MethodInfo SaveMethod = GammaType.GetMethod("Save", Statics);
+        static readonly MethodInfo InterfacePathMethod = typeof(Brightness).GetMethod("InterfacePath", Statics);
+
+        // The test's own view of a display's ramp: 768 entries, red, green
+        // then blue, the same layout as Gamma's Ramp.
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateDC(string driver, string device, string output, IntPtr initData);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] static extern bool GetDeviceGammaRamp(IntPtr dc, [In, Out] ushort[] ramp);
+        [DllImport("gdi32.dll")] static extern bool SetDeviceGammaRamp(IntPtr dc, [In] ushort[] ramp);
 
         static int _failures;
 
@@ -61,6 +77,10 @@ namespace Keycap.Tests
                 RestoreKeepsUnconfirmed(file);
                 SaveDeletesWhenEmpty(file);
                 RoundTrip(file);
+                RefusalsSurviveScanForKept();
+                RefusedAnswersAtOnce();
+                ForgetRefusalsClears();
+                WrongMonitorNeverWritten();
             }
             catch (Exception ex)
             {
@@ -163,11 +183,114 @@ namespace Keycap.Tests
             Check(same == 768, "round trip: all 768 ramp values match (" + same + " did)");
         }
 
+        static void RefusalsSurviveScanForKept()
+        {
+            // Nothing known, so RestoreExcept has nothing to restore and only
+            // the refusals are in play.
+            Known().Clear();
+            Refused()["p3"] = Device;
+
+            Gamma.RestoreExcept(new[] { "p3" });
+            Check(Refused().Contains("p3"), "RestoreExcept keeping p3: p3's refusal survives");
+
+            Gamma.RestoreExcept(new string[0]);
+            Check(!Refused().Contains("p3"), "RestoreExcept keeping nothing: p3's refusal is gone");
+        }
+
+        static void RefusedAnswersAtOnce()
+        {
+            Refused()["p4"] = Device;
+            Stopwatch watch = Stopwatch.StartNew();
+            bool applied = Gamma.Apply("p4", Device, 50);
+            watch.Stop();
+            Check(!applied, "Apply on refused p4 is false");
+            Check(watch.ElapsedMilliseconds < 50,
+                  "Apply on refused p4 answers in under 50 ms (" + watch.ElapsedMilliseconds + " ms)");
+        }
+
+        static void ForgetRefusalsClears()
+        {
+            Refused()["p4"] = Device;
+            Gamma.ForgetRefusals();
+            Gamma.Apply("p5", Device, 50);
+            Check(Refused().Count == 0, "ForgetRefusals then Apply(p5): no refusal is left (" + Refused().Count + " are)");
+        }
+
+        static void WrongMonitorNeverWritten()
+        {
+            const string path = "not-this-monitor";
+            string device = Screen.AllScreens[0].DeviceName;
+
+            // Restore only leaves the ramp alone when it can tell the device
+            // belongs to another monitor; one whose path cannot be read would
+            // have the scaled original below set on it. So that is checked
+            // first, and nothing is run on such a device.
+            string devicePath = (string)InterfacePathMethod.Invoke(null, new object[] { device });
+            if (devicePath == null)
+            {
+                Check(false, "wrong monitor: " + device + " has an interface path - nothing else run");
+                return;
+            }
+
+            IntPtr dc = CreateDC("DISPLAY", device, null, IntPtr.Zero);
+            if (dc == IntPtr.Zero)
+            {
+                Check(false, "wrong monitor: " + device + " can be opened - nothing else run");
+                return;
+            }
+
+            ushort[] before = new ushort[768];
+            if (!GetDeviceGammaRamp(dc, before))
+            {
+                DeleteDC(dc);
+                Check(false, "wrong monitor: " + device + "'s ramp can be read - nothing else run");
+                return;
+            }
+
+            try
+            {
+                ushort[][] scaled = new ushort[3][];
+                for (int c = 0; c < 3; c++)
+                {
+                    scaled[c] = new ushort[256];
+                    for (int i = 0; i < 256; i++) scaled[c][i] = (ushort)(before[c * 256 + i] * 0.9);
+                }
+
+                object entry = Activator.CreateInstance(EntryType, true);
+                EntryType.GetField("Device").SetValue(entry, device);
+                EntryType.GetField("Original").SetValue(entry, MakeRamp(scaled));
+                EntryType.GetField("Applied").SetValue(entry, true);
+                Known()[path] = entry;
+
+                Check(Gamma.Restore(path), "wrong monitor: Restore(" + path + ") on " + device + " is true");
+                Check(!Known().Contains(path), "wrong monitor: the entry is forgotten");
+
+                ushort[] after = new ushort[768];
+                bool read = GetDeviceGammaRamp(dc, after);
+                int same = 0;
+                if (read)
+                    for (int i = 0; i < 768; i++)
+                        if (after[i] == before[i]) same++;
+                Check(read && same == 768,
+                      "wrong monitor: " + device + "'s ramp is untouched (" + (read ? same + " of 768 match" : "read-back failed") + ")");
+            }
+            finally
+            {
+                SetDeviceGammaRamp(dc, before);
+                DeleteDC(dc);
+            }
+        }
+
         // ---- helpers --------------------------------------------------------
 
         static IDictionary Known()
         {
             return (IDictionary)KnownField.GetValue(null);
+        }
+
+        static IDictionary Refused()
+        {
+            return (IDictionary)RefusedField.GetValue(null);
         }
 
         /// <summary>Forget everything Gamma knows and that it has read the
