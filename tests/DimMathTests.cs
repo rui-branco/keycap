@@ -8,7 +8,7 @@ namespace KeycapTests
     /// dependency is worth adding for a handful of sums, so this is a plain
     /// console program: every check says FAIL and names itself when it does
     /// not hold, and the exit code is 0 only when they all hold. Run it with
-    /// tests/run-tests.ps1, which compiles it with DimMath.cs alone.
+    /// tests/run.ps1, which compiles it against the keycap.exe it builds.
     /// </summary>
     static class DimMathTests
     {
